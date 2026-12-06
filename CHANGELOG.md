@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.4.1](https://github.com/acidtib/pececito/compare/v1.4.0...v1.4.1) (2026-12-06)
+
+
+### Bug Fixes
+
+* resolve fishing, detection, UI, addon, and installer issues ([#46](https://github.com/acidtib/pececito/issues/46)) ([b947c16](https://github.com/acidtib/pececito/commit/b947c1644011be89290f0f83fcb8d0ee5dd007a4))
+
 ## [1.4.0](https://github.com/acidtib/pececito/compare/v1.3.0...v1.4.0) (2026-11-17)
 
 
