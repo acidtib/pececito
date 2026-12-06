@@ -94,27 +94,45 @@ pub enum Detection {
 }
 
 pub fn detect() -> Result<Detection, String> {
+    let mut scanner = None;
+    detect_with(&mut scanner)
+}
+
+pub(crate) fn detect_with(
+    scanner: &mut Option<window::WindowScanner>,
+) -> Result<Detection, String> {
     if cfg!(not(target_os = "linux")) {
         return Err("Finding the game isn't supported on this system yet".into());
     }
     let Some(process) = process::find_process(Path::new("/proc"))? else {
         return Ok(Detection::NotRunning);
     };
-    let Some(window) = window::find_window(&process)? else {
-        return Ok(Detection::NoWindow(process));
+    let active_scanner = match scanner {
+        Some(existing) => existing,
+        None => scanner.insert(window::WindowScanner::new()?),
+    };
+    let window = match active_scanner.find_window(&process) {
+        Ok(Some(window)) => window,
+        Ok(None) => return Ok(Detection::NoWindow(process)),
+        Err(error) => {
+            *scanner = None;
+            return Err(error);
+        }
     };
     let addon = match addon_files(&process) {
         AddonFiles::Missing => AddonState::NotInstalled,
         AddonFiles::Different(mismatch) => AddonState::Mismatched(mismatch),
-        AddonFiles::Current => match SignalReader::new(&window).and_then(|reader| reader.read()) {
-            Ok(None) => AddonState::NotShowing,
-            Ok(Some(Frame {
-                state: PlayerState::NoPole,
-                ..
-            })) => AddonState::NoPole,
-            Ok(Some(_)) => AddonState::Showing,
-            Err(error) => AddonState::Unreadable(error),
-        },
+        AddonFiles::Current => {
+            match addon::read_signal(active_scanner.connection(), window.window_id) {
+                Ok(None) => AddonState::NotShowing,
+                Ok(Some(Frame {
+                    state: PlayerState::NoPole,
+                    ..
+                })) => AddonState::NoPole,
+                Ok(Some(_)) => AddonState::Showing,
+                Err(error) => AddonState::Unreadable(error),
+            }
+        }
     };
     Ok(Detection::Found(window, addon))
 }

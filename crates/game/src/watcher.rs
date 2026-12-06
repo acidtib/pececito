@@ -2,7 +2,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::{Detection, detect};
+use crate::{Detection, detect_with};
 
 const SCAN_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -20,8 +20,9 @@ impl Watcher {
         let (sender, results) = mpsc::channel();
         let thread = thread::spawn(move || {
             let mut last = None;
+            let mut scanner = None;
             loop {
-                let detection = detect();
+                let detection = detect_with(&mut scanner);
                 if last.as_ref() != Some(&detection) {
                     if sender.send(detection.clone()).is_err() {
                         return;

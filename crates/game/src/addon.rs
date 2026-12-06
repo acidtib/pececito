@@ -227,45 +227,42 @@ impl SignalReader {
     /// What the addon shows; `None` when its strip isn't on screen, or is drawn by another
     /// version of the addon, as it is until the game reloads after an update.
     pub fn read(&self) -> Result<Option<Frame>, String> {
-        let failed = |error: &dyn std::fmt::Display| format!("reading the game window: {error}");
-        let geometry = self
-            .connection
-            .get_geometry(self.window)
-            .map_err(|error| failed(&error))?
-            .reply()
-            .map_err(|error| failed(&error))?;
-        let width = REGION_WIDTH.min(geometry.width);
-        let height = REGION_HEIGHT.min(geometry.height);
-        let image = self
-            .connection
-            .get_image(
-                ImageFormat::Z_PIXMAP,
-                self.window,
-                0,
-                0,
-                width,
-                height,
-                u32::MAX,
-            )
-            .map_err(|error| failed(&error))?
-            .reply()
-            .map_err(|error| match error {
-                // The X server refuses to read a window that isn't viewable.
-                ReplyError::X11Error(X11Error {
-                    error_kind: ErrorKind::Match,
-                    ..
-                }) => "the window is minimized or on another desktop".to_string(),
-                error => failed(&error),
-            })?;
-        let pixels = usize::from(width) * usize::from(height);
-        if image.data.len() != pixels * 4 {
-            return Err(format!(
-                "reading the game window: expected 32-bit pixels, got {} bytes for {pixels}",
-                image.data.len()
-            ));
-        }
-        Ok(decode(&image.data, usize::from(width)))
+        read_signal(&self.connection, self.window)
     }
+}
+
+pub(crate) fn read_signal(
+    connection: &RustConnection,
+    window: u32,
+) -> Result<Option<Frame>, String> {
+    let failed = |error: &dyn std::fmt::Display| format!("reading the game window: {error}");
+    let geometry = connection
+        .get_geometry(window)
+        .map_err(|error| failed(&error))?
+        .reply()
+        .map_err(|error| failed(&error))?;
+    let width = REGION_WIDTH.min(geometry.width);
+    let height = REGION_HEIGHT.min(geometry.height);
+    let image = connection
+        .get_image(ImageFormat::Z_PIXMAP, window, 0, 0, width, height, u32::MAX)
+        .map_err(|error| failed(&error))?
+        .reply()
+        .map_err(|error| match error {
+            // The X server refuses to read a window that isn't viewable.
+            ReplyError::X11Error(X11Error {
+                error_kind: ErrorKind::Match,
+                ..
+            }) => "the window is minimized or on another desktop".to_string(),
+            error => failed(&error),
+        })?;
+    let pixels = usize::from(width) * usize::from(height);
+    if image.data.len() != pixels * 4 {
+        return Err(format!(
+            "reading the game window: expected 32-bit pixels, got {} bytes for {pixels}",
+            image.data.len()
+        ));
+    }
+    Ok(decode(&image.data, usize::from(width)))
 }
 
 /// Reads the strip's cells from the top-left corner of rows of 32-bit pixels, stored blue,
@@ -633,7 +630,7 @@ mod tests {
             });
         assert_eq!(
             (addon_version(), fingerprint),
-            (Some(5), 17_154_879_250_868_598_334)
+            (Some(6), 4_924_003_581_699_935_831)
         );
     }
 }

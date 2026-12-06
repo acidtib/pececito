@@ -5,7 +5,7 @@
 -- The app reads the same layout, so change both together and give the addon a new version.
 
 -- The "## Version" in Pececito.toc.
-local VERSION = 5
+local VERSION = 6
 local MAGENTA = 5
 local CYAN = 3
 local VERSION_CELLS = 2
@@ -65,7 +65,14 @@ local moves = 0
 -- The looted item on the strip, and how many items have been on it.
 local lootSerial, lootItem, lootCount = 0, 0, 0
 
+-- The last values painted onto the strip, so unchanged frames skip repainting.
+local lastState, lastMoves, lastLootSerial
+
 local function show(state)
+    if state == lastState and moves == lastMoves and lootSerial == lastLootSerial then
+        return
+    end
+    lastState, lastMoves, lastLootSerial = state, moves, lootSerial
     for index = #payload, 1, -1 do
         payload[index] = nil
     end
@@ -219,7 +226,9 @@ local function trackMoves()
             or math.abs(x - lastX) > MOVE_DISTANCE
             or math.abs(y - lastY) > MOVE_DISTANCE
     end
-    lastMap, lastX, lastY = map, x, y
+    if map then
+        lastMap, lastX, lastY = map, x, y
+    end
     if moving == nil then
         return
     end

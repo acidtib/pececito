@@ -11,59 +11,87 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::{GameProcess, GameWindow, Rect};
 
-/// Proton runs the client under XWayland, so the window is found through EWMH: the top-level
-/// whose `_NET_WM_PID` is the client's pid.
-pub(crate) fn find_window(process: &GameProcess) -> Result<Option<GameWindow>, String> {
-    let (connection, root) = connect()?;
-    let atoms = Atoms::intern(&connection)?;
+/// Keeps one X11 connection and interned atoms for repeated game window scans.
+pub(crate) struct WindowScanner {
+    connection: RustConnection,
+    root: Window,
+    atoms: Atoms,
+}
 
-    let clients = get_property(
-        &connection,
-        root,
-        atoms.client_list,
-        AtomEnum::WINDOW.into(),
-        u32::MAX,
-    )?;
-    for window in clients.value32().into_iter().flatten() {
-        let failed = |error: &dyn std::fmt::Display| {
-            format!("reading property of window {window:#x}: {error}")
-        };
-        let window_pid = match connection
-            .get_property(false, window, atoms.wm_pid, AtomEnum::CARDINAL, 0, 1)
-            .map_err(|error| failed(&error))?
-            .reply()
-        {
-            Ok(reply) => reply.value32().and_then(|mut values| values.next()),
-            // A window closed since the list was read; it isn't the game's.
-            Err(ReplyError::X11Error(_)) => continue,
-            Err(error) => return Err(failed(&error)),
-        };
-        if window_pid != Some(process.pid) {
-            continue;
-        }
-        let title = get_property(
-            &connection,
-            window,
-            atoms.wm_name,
-            atoms.utf8_string,
-            u32::MAX,
-        )?;
-        let class = get_property(
-            &connection,
-            window,
-            AtomEnum::WM_CLASS.into(),
-            AtomEnum::STRING.into(),
-            u32::MAX,
-        )?;
-        return Ok(Some(GameWindow {
-            process: process.clone(),
-            window_id: window,
-            title: String::from_utf8_lossy(&title.value).into_owned(),
-            class: wm_class_name(&class.value),
-            geometry: root_geometry(&connection, root, window)?,
-        }));
+impl WindowScanner {
+    pub(crate) fn new() -> Result<Self, String> {
+        let (connection, root) = connect()?;
+        let atoms = Atoms::intern(&connection)?;
+        Ok(WindowScanner {
+            connection,
+            root,
+            atoms,
+        })
     }
-    Ok(None)
+
+    pub(crate) fn connection(&self) -> &RustConnection {
+        &self.connection
+    }
+
+    /// Proton runs the client under XWayland, so the window is found through EWMH: the top-level
+    /// whose `_NET_WM_PID` is the client's pid.
+    pub(crate) fn find_window(&self, process: &GameProcess) -> Result<Option<GameWindow>, String> {
+        let clients = get_property(
+            &self.connection,
+            self.root,
+            self.atoms.client_list,
+            AtomEnum::WINDOW.into(),
+            u32::MAX,
+        )?;
+        for window in clients.value32().into_iter().flatten() {
+            let Some(pid_reply) = get_property_if_present(
+                &self.connection,
+                window,
+                self.atoms.wm_pid,
+                AtomEnum::CARDINAL.into(),
+                1,
+            )?
+            else {
+                continue;
+            };
+            let window_pid = pid_reply.value32().and_then(|mut values| values.next());
+            if window_pid != Some(process.pid) {
+                continue;
+            }
+            let Some(title) = get_property_if_present(
+                &self.connection,
+                window,
+                self.atoms.wm_name,
+                self.atoms.utf8_string,
+                u32::MAX,
+            )?
+            else {
+                continue;
+            };
+            let Some(class) = get_property_if_present(
+                &self.connection,
+                window,
+                AtomEnum::WM_CLASS.into(),
+                AtomEnum::STRING.into(),
+                u32::MAX,
+            )?
+            else {
+                continue;
+            };
+            let Some(geometry) = root_geometry_if_present(&self.connection, self.root, window)?
+            else {
+                continue;
+            };
+            return Ok(Some(GameWindow {
+                process: process.clone(),
+                window_id: window,
+                title: String::from_utf8_lossy(&title.value).into_owned(),
+                class: wm_class_name(&class.value),
+                geometry,
+            }));
+        }
+        Ok(None)
+    }
 }
 
 /// Checks whether a window has keyboard focus, keeping one X connection for repeated checks.
@@ -138,8 +166,32 @@ pub fn follow_frame(window: u32, positions: Sender<(i32, i32)>) -> Result<(), St
         .map_state
         == MapState::VIEWABLE;
     let mut last = None;
+    let mut check = mapped;
+    let handle = |event: Event, mapped: &mut bool, check: &mut bool| -> bool {
+        match event {
+            Event::MapNotify(_) => {
+                *mapped = true;
+                *check = true;
+                true
+            }
+            Event::UnmapNotify(_) => {
+                *mapped = false;
+                true
+            }
+            Event::ConfigureNotify(_) => {
+                *check = true;
+                true
+            }
+            Event::PropertyNotify(property) if property.atom == extents_atom => {
+                *check = true;
+                true
+            }
+            Event::DestroyNotify(_) => false,
+            _ => true,
+        }
+    };
     loop {
-        if mapped {
+        if check && mapped {
             let frame = frame_position(&connection, root, window, extents_atom)?;
             if last != Some(frame) {
                 if positions.send(frame).is_err() {
@@ -148,14 +200,20 @@ pub fn follow_frame(window: u32, positions: Sender<(i32, i32)>) -> Result<(), St
                 last = Some(frame);
             }
         }
+        check = false;
         let event = connection
             .wait_for_event()
             .map_err(|error| format!("events of window {window:#x}: {error}"))?;
-        match event {
-            Event::MapNotify(_) => mapped = true,
-            Event::UnmapNotify(_) => mapped = false,
-            Event::DestroyNotify(_) => return Ok(()),
-            _ => {}
+        if !handle(event, &mut mapped, &mut check) {
+            return Ok(());
+        }
+        while let Some(event) = connection
+            .poll_for_event()
+            .map_err(|error| format!("events of window {window:#x}: {error}"))?
+        {
+            if !handle(event, &mut mapped, &mut check) {
+                return Ok(());
+            }
         }
     }
 }
@@ -207,21 +265,37 @@ struct Atoms {
 
 impl Atoms {
     fn intern(connection: &RustConnection) -> Result<Self, String> {
-        let intern = |name: &str| -> Result<u32, String> {
-            let cookie = connection
+        let send = |name: &str| {
+            connection
                 .intern_atom(false, name.as_bytes())
-                .map_err(|error| format!("{name}: {error}"))?;
-            Ok(cookie
-                .reply()
-                .map_err(|error| format!("{name}: {error}"))?
-                .atom)
+                .map_err(|error| format!("{name}: {error}"))
         };
+        let active_window = send("_NET_ACTIVE_WINDOW")?;
+        let client_list = send("_NET_CLIENT_LIST")?;
+        let wm_pid = send("_NET_WM_PID")?;
+        let wm_name = send("_NET_WM_NAME")?;
+        let utf8_string = send("UTF8_STRING")?;
         Ok(Atoms {
-            active_window: intern("_NET_ACTIVE_WINDOW")?,
-            client_list: intern("_NET_CLIENT_LIST")?,
-            wm_pid: intern("_NET_WM_PID")?,
-            wm_name: intern("_NET_WM_NAME")?,
-            utf8_string: intern("UTF8_STRING")?,
+            active_window: active_window
+                .reply()
+                .map_err(|error| format!("_NET_ACTIVE_WINDOW: {error}"))?
+                .atom,
+            client_list: client_list
+                .reply()
+                .map_err(|error| format!("_NET_CLIENT_LIST: {error}"))?
+                .atom,
+            wm_pid: wm_pid
+                .reply()
+                .map_err(|error| format!("_NET_WM_PID: {error}"))?
+                .atom,
+            wm_name: wm_name
+                .reply()
+                .map_err(|error| format!("_NET_WM_NAME: {error}"))?
+                .atom,
+            utf8_string: utf8_string
+                .reply()
+                .map_err(|error| format!("UTF8_STRING: {error}"))?
+                .atom,
         })
     }
 }
@@ -240,19 +314,42 @@ fn get_property(
         .map_err(|error| format!("reading property of window {window:#x}: {error}"))
 }
 
+/// Returns `Ok(None)` when the window closed before the X server answered.
+fn get_property_if_present(
+    connection: &RustConnection,
+    window: Window,
+    property: u32,
+    kind: u32,
+    length: u32,
+) -> Result<Option<GetPropertyReply>, String> {
+    let failed =
+        |error: &dyn std::fmt::Display| format!("reading property of window {window:#x}: {error}");
+    match connection
+        .get_property(false, window, property, kind, 0, length)
+        .map_err(|error| failed(&error))?
+        .reply()
+    {
+        Ok(reply) => Ok(Some(reply)),
+        Err(ReplyError::X11Error(_)) => Ok(None),
+        Err(error) => Err(failed(&error)),
+    }
+}
+
 fn root_geometry(
     connection: &RustConnection,
     root: Window,
     window: Window,
 ) -> Result<Rect, String> {
-    let geometry = connection
+    let geometry_cookie = connection
         .get_geometry(window)
-        .map_err(|error| format!("geometry of window {window:#x}: {error}"))?
+        .map_err(|error| format!("geometry of window {window:#x}: {error}"))?;
+    let origin_cookie = connection
+        .translate_coordinates(window, root, 0, 0)
+        .map_err(|error| format!("position of window {window:#x}: {error}"))?;
+    let geometry = geometry_cookie
         .reply()
         .map_err(|error| format!("geometry of window {window:#x}: {error}"))?;
-    let origin = connection
-        .translate_coordinates(window, root, 0, 0)
-        .map_err(|error| format!("position of window {window:#x}: {error}"))?
+    let origin = origin_cookie
         .reply()
         .map_err(|error| format!("position of window {window:#x}: {error}"))?;
     Ok(Rect {
@@ -261,6 +358,36 @@ fn root_geometry(
         width: geometry.width.into(),
         height: geometry.height.into(),
     })
+}
+
+/// Returns `Ok(None)` when the window closed before the X server answered.
+fn root_geometry_if_present(
+    connection: &RustConnection,
+    root: Window,
+    window: Window,
+) -> Result<Option<Rect>, String> {
+    let geometry_cookie = connection
+        .get_geometry(window)
+        .map_err(|error| format!("geometry of window {window:#x}: {error}"))?;
+    let origin_cookie = connection
+        .translate_coordinates(window, root, 0, 0)
+        .map_err(|error| format!("position of window {window:#x}: {error}"))?;
+    let geometry = match geometry_cookie.reply() {
+        Ok(reply) => reply,
+        Err(ReplyError::X11Error(_)) => return Ok(None),
+        Err(error) => return Err(format!("geometry of window {window:#x}: {error}")),
+    };
+    let origin = match origin_cookie.reply() {
+        Ok(reply) => reply,
+        Err(ReplyError::X11Error(_)) => return Ok(None),
+        Err(error) => return Err(format!("position of window {window:#x}: {error}")),
+    };
+    Ok(Some(Rect {
+        x: origin.dst_x.into(),
+        y: origin.dst_y.into(),
+        width: geometry.width.into(),
+        height: geometry.height.into(),
+    }))
 }
 
 /// `WM_CLASS` is two NUL-terminated strings, instance then class; the class is the stable one.
