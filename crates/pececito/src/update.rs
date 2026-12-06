@@ -6,6 +6,7 @@ use std::io::Write;
 use std::mem;
 use std::path::PathBuf;
 use std::process::{self, Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, SystemTime};
@@ -178,17 +179,20 @@ fn received<T>(result: &Receiver<Result<T, String>>) -> Option<Result<T, String>
 /// Whether this copy was put in place by the install script, which can then replace it. A build
 /// run from elsewhere, or on a system the script doesn't cover, gets the release page.
 pub fn installs_itself() -> bool {
-    if cfg!(not(target_os = "linux")) {
-        return false;
-    }
-    let app = installed_app().and_then(|app| app.canonicalize().ok());
-    let running = env::current_exe()
-        .ok()
-        .and_then(|running| running.canonicalize().ok());
-    match (app, running) {
-        (Some(app), Some(running)) => running.starts_with(app),
-        _ => false,
-    }
+    static INSTALLS_ITSELF: OnceLock<bool> = OnceLock::new();
+    *INSTALLS_ITSELF.get_or_init(|| {
+        if cfg!(not(target_os = "linux")) {
+            return false;
+        }
+        let app = installed_app().and_then(|app| app.canonicalize().ok());
+        let running = env::current_exe()
+            .ok()
+            .and_then(|running| running.canonicalize().ok());
+        match (app, running) {
+            (Some(app), Some(running)) => running.starts_with(app),
+            _ => false,
+        }
+    })
 }
 
 fn installed_app() -> Option<PathBuf> {
@@ -238,9 +242,8 @@ fn quiet(program: &str) -> Command {
 
 /// Opens a file or web page in the desktop's default app for it.
 pub fn open(target: &OsStr) -> Result<(), String> {
-    // `start` takes its first quoted argument as a window title, so it gets an empty one.
     let (program, arguments): (&str, &[&str]) = if cfg!(target_os = "windows") {
-        ("cmd", &["/C", "start", ""])
+        ("rundll32", &["url.dll,FileProtocolHandler"])
     } else {
         ("xdg-open", &[])
     };
