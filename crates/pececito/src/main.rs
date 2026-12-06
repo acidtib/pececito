@@ -12,6 +12,7 @@ mod item_icons {
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, SystemTime};
@@ -23,8 +24,8 @@ use rune::{
 };
 use rune_kit::ShortcutRecorderState;
 
-use angler::{Angler, Report};
-use fishing::{HookDelay, Run};
+use angler::{Angler, ReelGuard, Report};
+use fishing::{Haul, HookDelay, Run};
 use game::{AddonState, Detection, GameWindow, Keystroke, Watcher};
 use settings::Settings;
 use update::Update;
@@ -78,6 +79,7 @@ struct Fishing {
     /// App clock time the session started; the run's times count from here.
     started: f64,
     run: Run,
+    haul: Haul,
     has_focus: bool,
 }
 
@@ -143,13 +145,32 @@ impl Job {
             Job::Idle | Job::Running(_) => None,
         }
     }
+
+    fn clear_error(&mut self) {
+        if matches!(self, Job::Failed(_)) {
+            *self = Job::Idle;
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 struct Finished {
     run: Run,
+    haul: Haul,
     duration: f64,
     reason: StopReason,
+}
+
+impl Finished {
+    fn new(run: Run, duration: f64, reason: StopReason) -> Self {
+        let haul = Haul::new(&run.history);
+        Finished {
+            run,
+            haul,
+            duration,
+            reason,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -177,9 +198,13 @@ struct State {
     save_error: Option<String>,
     watcher: Option<Watcher>,
     angler: Option<Angler>,
+    /// Cancels a background reel-in when a new session starts or the app closes.
+    reeling: Option<ReelGuard>,
     /// The names of items the addon has seen looted, by item id.
     item_names: HashMap<u32, String>,
-    /// The icons of the items fishing can give, by item id; loaded in `setup`.
+    /// Decodes item icons on first catch, set in `setup`.
+    images: Option<ImageCache>,
+    /// Loaded icons of items caught so far, by item id.
     item_icons: HashMap<u32, Image>,
     install: Job,
     open_config: Job,
@@ -225,7 +250,9 @@ impl State {
             save_error: None,
             watcher: None,
             angler: None,
+            reeling: None,
             item_names: HashMap::new(),
+            images: None,
             item_icons: HashMap::new(),
             install: Job::Idle,
             open_config: Job::Idle,
@@ -282,14 +309,15 @@ impl State {
             return;
         };
         self.clock = tx.clock();
+        self.reeling = None;
         let keystroke = match Keystroke::parse(&shortcut.to_string()) {
             Ok(keystroke) => keystroke,
             Err(error) => {
-                self.session = Session::Stopped(Finished {
-                    run: Run::new(0.0, self.hook_delay, 0),
-                    duration: 0.0,
-                    reason: StopReason::Failed(error),
-                });
+                self.session = Session::Stopped(Finished::new(
+                    Run::new(0.0, self.hook_delay, 0),
+                    0.0,
+                    StopReason::Failed(error),
+                ));
                 return;
             }
         };
@@ -304,7 +332,8 @@ impl State {
         self.session = Session::Fishing(Fishing {
             started: self.clock,
             run: Run::new(0.0, self.hook_delay, 0),
-            has_focus: true,
+            haul: Haul::default(),
+            has_focus: false,
         });
         tx.wake_after(SESSION_REFRESH);
     }
@@ -336,6 +365,7 @@ impl State {
         if let Session::Fishing(fishing) = std::mem::take(&mut self.session) {
             self.session = Session::Stopped(Finished {
                 run: fishing.run,
+                haul: fishing.haul,
                 duration: self.clock - fishing.started,
                 reason,
             });
@@ -348,20 +378,52 @@ impl State {
             Err(error) => Game::Error(error),
         };
         if self.window().is_none() {
+            self.install.clear_error();
             self.end(StopReason::GameClosed);
+        } else if matches!(self.addon(), Some(AddonState::Showing | AddonState::NoPole)) {
+            self.install.clear_error();
         }
     }
 
     fn receive(&mut self, report: Report) {
-        let Session::Fishing(fishing) = &mut self.session else {
+        if !self.is_fishing() {
             return;
-        };
+        }
         match report {
-            Report::Run(run) => fishing.run = run,
+            Report::Run(run) => {
+                let haul = Haul::new(&run.history);
+                self.load_icons_for(&haul);
+                if let Session::Fishing(fishing) = &mut self.session {
+                    fishing.run = run;
+                    fishing.haul = haul;
+                }
+            }
             Report::ItemNames(names) => self.item_names.extend(names),
-            Report::Focus(has_focus) => fishing.has_focus = has_focus,
+            Report::Focus(has_focus) => {
+                if let Session::Fishing(fishing) = &mut self.session {
+                    fishing.has_focus = has_focus;
+                }
+            }
             Report::AddonMissing => self.end(StopReason::AddonMissing),
             Report::Failed(error) => self.end(StopReason::Failed(error)),
+        }
+    }
+
+    fn load_icons_for(&mut self, haul: &Haul) {
+        let Some(images) = &self.images else {
+            return;
+        };
+        let items = haul
+            .latest
+            .iter()
+            .map(|latest| latest.item)
+            .chain(haul.rest.iter().map(|loot| loot.item));
+        for item in items {
+            if !self.item_icons.contains_key(&item)
+                && let Some(bytes) = icon_bytes(item)
+            {
+                self.item_icons.insert(item, images.load(bytes));
+            }
         }
     }
 
@@ -381,7 +443,7 @@ impl State {
             return false;
         }
         if let Some(angler) = self.angler.take() {
-            angler.reel_in();
+            self.reeling = Some(angler.reel_in());
         }
         self.end(StopReason::TimeUp(label));
         // Polls land a little past the limit; the session ran as long as it was set to.
@@ -694,15 +756,16 @@ fn init() -> State {
     state
 }
 
-/// Loads each built-in icon once; items that share an icon share its image.
-fn load_item_icons(images: &ImageCache) -> HashMap<u32, Image> {
-    let by_name: HashMap<&str, Image> = item_icons::ITEM_ICONS
-        .iter()
-        .map(|&(name, bytes)| (name, images.load(bytes)))
-        .collect();
-    game::fishing_loot_icons()
-        .filter_map(|(item, icon)| Some((item, by_name.get(icon)?.clone())))
-        .collect()
+/// The embedded icon bytes for an item id, without decoding until the item is caught.
+fn icon_bytes(item: u32) -> Option<&'static [u8]> {
+    static BY_ITEM: OnceLock<HashMap<u32, &'static [u8]>> = OnceLock::new();
+    let by_item = BY_ITEM.get_or_init(|| {
+        let by_name: HashMap<&str, &[u8]> = item_icons::ITEM_ICONS.iter().copied().collect();
+        game::fishing_loot_icons()
+            .filter_map(|(id, name)| Some((id, *by_name.get(name)?)))
+            .collect()
+    });
+    by_item.get(&item).copied()
 }
 
 fn setup(state: &mut State, waker: Waker) {
@@ -711,7 +774,7 @@ fn setup(state: &mut State, waker: Waker) {
     // Rasterized at 2x so it stays sharp on HiDPI; smaller scales draw from its mips.
     let images = ImageCache::new(waker.clone());
     state.logo = Some(images.svg(LOGO_SVG, ui::LOGO_SIZE, 2.0));
-    state.item_icons = load_item_icons(&images);
+    state.images = Some(images);
     if !rune::is_headless() {
         state.next_update_check = Some(update::next_check(
             state.last_update_check,
@@ -771,18 +834,18 @@ fn on_key(state: &mut State, event: &KeyEvent, _tx: &mut Tx) -> bool {
     false
 }
 
-/// Saves where the window sits. A Wayland window can't see its position, so without XWayland it
-/// saves nothing and the compositor places the window.
+/// Saves where the window sits and flushes pending settings writes before exit. A Wayland
+/// window can't see its position, so without XWayland it saves no position but still flushes.
 fn save_window_position(state: &mut State, _tx: &mut Tx) {
-    let Some(placement) = state.app_window.as_ref().and_then(WindowHandle::placement) else {
-        return;
-    };
-    if placement.minimized || placement.maximized || placement.full_screen {
-        return;
+    if let Some(placement) = state.app_window.as_ref().and_then(WindowHandle::placement)
+        && !placement.minimized
+        && !placement.maximized
+        && !placement.full_screen
+    {
+        state.drain_frame_positions();
+        let position = state.frame_position.unwrap_or(placement.position);
+        state.save(move |prefs| prefs.set(WINDOW_POSITION_PREF, &position));
     }
-    state.drain_frame_positions();
-    let position = state.frame_position.unwrap_or(placement.position);
-    state.save(move |prefs| prefs.set(WINDOW_POSITION_PREF, &position));
     // The process may end once the window closes; let queued writes land first.
     if let Err(error) = state.settings.flush(SAVE_ON_CLOSE_LIMIT) {
         eprintln!("pececito: {error}");
@@ -1096,11 +1159,7 @@ mod tests {
                 });
             }
             state.item_names.insert(6358, "Oily Blackmouth".to_string());
-            state.session = Session::Stopped(Finished {
-                run,
-                duration: 80.0,
-                reason: StopReason::Stopped,
-            });
+            state.session = Session::Stopped(Finished::new(run, 80.0, StopReason::Stopped));
         });
         runtime.frame(0.1);
         assert!(runtime.find("latest-catch").is_some());
@@ -1137,11 +1196,7 @@ mod tests {
             state
                 .item_names
                 .insert(6347, "Formula: Enchant Bracer - Minor Strength".to_string());
-            state.session = Session::Stopped(Finished {
-                run,
-                duration: 20.0,
-                reason: StopReason::Stopped,
-            });
+            state.session = Session::Stopped(Finished::new(run, 20.0, StopReason::Stopped));
         });
         runtime.frame(0.1);
         let rect = |key: &str| {
@@ -1205,6 +1260,11 @@ mod tests {
         );
 
         runtime.update(|state, _tx| state.apply(Ok(found())));
+        assert_eq!(
+            runtime.state.install_error(),
+            None,
+            "stale install error clears once the addon shows"
+        );
         runtime.frame(1.0 / 60.0);
         tap(&mut runtime, "fish");
         assert!(runtime.state.is_fishing());
@@ -1252,6 +1312,21 @@ mod tests {
     fn losing_focus_shows_on_the_session() {
         let mut runtime = ready();
         tap(&mut runtime, "fish");
+        assert!(matches!(
+            &runtime.state.session,
+            Session::Fishing(Fishing {
+                has_focus: false,
+                ..
+            })
+        ));
+        runtime.update(|state, _tx| state.receive(Report::Focus(true)));
+        assert!(matches!(
+            &runtime.state.session,
+            Session::Fishing(Fishing {
+                has_focus: true,
+                ..
+            })
+        ));
         runtime.update(|state, _tx| state.receive(Report::Focus(false)));
         assert!(matches!(
             &runtime.state.session,
@@ -1260,6 +1335,21 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn closing_flushes_settings_without_window_placement() -> Result<(), std::io::Error> {
+        let directory = std::env::temp_dir().join(format!("pececito-flush-{}", std::process::id()));
+        let path = directory.join("prefs.json");
+        let mut runtime = runtime_with(Prefs::at(&path));
+        runtime.update(|state, tx| {
+            state.pick_hook_delay(0);
+            save_window_position(state, tx);
+        });
+        let restored = State::new(Prefs::at(&path));
+        std::fs::remove_dir_all(&directory)?;
+        assert_eq!(restored.hook_delay, HookDelay::Short);
+        Ok(())
     }
 
     #[test]

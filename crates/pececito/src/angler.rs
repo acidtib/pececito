@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -29,12 +31,23 @@ pub enum Report {
     Failed(String),
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 enum Command {
     /// Pick up again after a pause.
     Resume,
     /// Reel in the line if one is out, then stop.
     ReelIn,
+}
+
+/// Cancels a background reel-in when dropped, so a new session never races an old one.
+pub struct ReelGuard {
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for ReelGuard {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Reeling in at the end of a session.
@@ -50,6 +63,7 @@ pub struct Angler {
     /// Dropping it is also what tells the thread to stop.
     commands: Sender<Command>,
     reports: Receiver<Report>,
+    cancel_reeling: Arc<AtomicBool>,
 }
 
 impl Angler {
@@ -62,6 +76,8 @@ impl Angler {
     ) -> Self {
         let (commands, command_receiver) = mpsc::channel();
         let (sender, reports) = mpsc::channel();
+        let cancel_reeling = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::clone(&cancel_reeling);
         thread::spawn(move || {
             let report = |report| {
                 if sender.send(report).is_ok() {
@@ -72,12 +88,17 @@ impl Angler {
                 window: &window,
                 keystroke: &keystroke,
                 commands: &command_receiver,
+                cancel_reeling: &cancel,
             };
             if let Err(error) = fishing.fish(hook_delay, &report) {
                 report(Report::Failed(error));
             }
         });
-        Angler { commands, reports }
+        Angler {
+            commands,
+            reports,
+            cancel_reeling,
+        }
     }
 
     pub fn resume(&self) {
@@ -87,9 +108,12 @@ impl Angler {
     }
 
     /// Stops fishing, reeling in first if a line is out or a cast is starting.
-    pub fn reel_in(self) {
+    pub fn reel_in(self) -> ReelGuard {
         if self.commands.send(Command::ReelIn).is_err() {
             eprintln!("pececito: can't reel in, the fishing thread already ended");
+        }
+        ReelGuard {
+            cancel: self.cancel_reeling,
         }
     }
 
@@ -103,6 +127,7 @@ struct Fishing<'a> {
     window: &'a GameWindow,
     keystroke: &'a Keystroke,
     commands: &'a Receiver<Command>,
+    cancel_reeling: &'a AtomicBool,
 }
 
 impl Fishing<'_> {
@@ -110,10 +135,12 @@ impl Fishing<'_> {
         let started = Instant::now();
         let signal = SignalReader::new(self.window)?;
         let focus_reader = FocusReader::new(self.window)?;
-        if signal.read()?.is_none() {
+        let Some(initial_frame) = signal.read()? else {
             report(Report::AddonMissing);
             return Ok(());
-        }
+        };
+        let initial_focus = focus_reader.has_focus()?;
+        report(Report::Focus(initial_focus));
         report(Report::ItemNames(game::item_names(&self.window.process)));
         let mut keyboard = Keyboard::new()?;
         let audio = GameAudio::open(self.window.process.pid)?;
@@ -121,13 +148,16 @@ impl Fishing<'_> {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_nanos() as u64);
         let mut run = Run::new(0.0, hook_delay, seed);
+        if initial_focus {
+            run.focus_gained(started.elapsed().as_secs_f64());
+        }
         report(Report::Run(run.clone()));
-        let mut focus: Option<(bool, Instant)> = None;
-        let mut activity = Activity::Idle;
+        let mut focus: Option<(bool, Instant)> = Some((initial_focus, Instant::now()));
+        let mut activity = activity_of(initial_frame.state);
         // A change counts once two reads in a row agree; single reads flicker as the channel ends.
-        let mut previous_read = None;
-        let mut moves = None;
-        let mut loot_serial = None;
+        let mut previous_read = Some(initial_frame);
+        let mut moves = Some(initial_frame.moves);
+        let mut loot_serial = Some(initial_frame.loot.serial);
         let mut signal_read = Instant::now();
         let mut signal_seen = Instant::now();
         let mut reeling: Option<Reeling> = None;
@@ -136,13 +166,8 @@ impl Fishing<'_> {
             let now = started.elapsed().as_secs_f64();
             let before = (run.phase, run.history.len());
             let mut looted = false;
-            // Reeling in carries on after the Angler is gone; reel_in drops it.
-            let commands = match self.commands() {
-                Some(commands) => commands,
-                None if reeling.is_some() => Vec::new(),
-                None => return Ok(()),
-            };
-            for command in commands {
+            let commands = read_commands(self.commands);
+            for command in commands.queued {
                 match command {
                     Command::Resume => run.resume(now),
                     Command::ReelIn => {
@@ -152,6 +177,10 @@ impl Fishing<'_> {
                         });
                     }
                 }
+            }
+            // Reeling in carries on after the Angler is gone; reel_in drops it.
+            if commands.disconnected && reeling.is_none() {
+                return Ok(());
             }
             if signal_read.elapsed() >= SIGNAL_CHECK {
                 signal_read = Instant::now();
@@ -186,12 +215,7 @@ impl Fishing<'_> {
                                 );
                             }
                             loot_serial = Some(frame.loot.serial);
-                            activity = match frame.state {
-                                PlayerState::Fishing => Activity::Fishing,
-                                PlayerState::Busy => Activity::Busy,
-                                PlayerState::NoPole => Activity::NoPole,
-                                PlayerState::Idle => Activity::Idle,
-                            };
+                            activity = activity_of(frame.state);
                         }
                         signal_seen = signal_read;
                     }
@@ -205,6 +229,9 @@ impl Fishing<'_> {
             run.tick(now);
 
             if let Some(reel) = &mut reeling {
+                if self.cancel_reeling.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
                 // A cast just pressed shows up as Casting until the game starts the channel.
                 let line_out = matches!(run.phase, Phase::Casting) || run.bobber_out();
                 let gave_up = reel.since.elapsed().as_secs_f64() >= CAST_LENGTH;
@@ -214,7 +241,11 @@ impl Fishing<'_> {
                 let due = reel
                     .pressed
                     .is_none_or(|pressed| pressed.elapsed() >= REEL_RETRY);
-                if activity == Activity::Fishing && due && focus_reader.has_focus()? {
+                if activity == Activity::Fishing
+                    && due
+                    && focus_reader.has_focus()?
+                    && !self.cancel_reeling.load(Ordering::Relaxed)
+                {
                     keyboard.press(self.keystroke)?;
                     reel.pressed = Some(Instant::now());
                     // A press on a bite hooks it, and the channel shows a moment after.
@@ -245,16 +276,54 @@ impl Fishing<'_> {
             }
         }
     }
+}
 
-    /// The commands sent since the last call, or `None` once the `Angler` is gone.
-    fn commands(&self) -> Option<Vec<Command>> {
-        let mut commands = Vec::new();
-        loop {
-            match self.commands.try_recv() {
-                Ok(command) => commands.push(command),
-                Err(TryRecvError::Empty) => return Some(commands),
-                Err(TryRecvError::Disconnected) => return None,
+fn activity_of(state: PlayerState) -> Activity {
+    match state {
+        PlayerState::Fishing => Activity::Fishing,
+        PlayerState::Busy => Activity::Busy,
+        PlayerState::NoPole => Activity::NoPole,
+        PlayerState::Idle => Activity::Idle,
+    }
+}
+
+struct Commands {
+    queued: Vec<Command>,
+    disconnected: bool,
+}
+
+fn read_commands(receiver: &Receiver<Command>) -> Commands {
+    let mut queued = Vec::new();
+    loop {
+        match receiver.try_recv() {
+            Ok(command) => queued.push(command),
+            Err(TryRecvError::Empty) => {
+                return Commands {
+                    queued,
+                    disconnected: false,
+                };
+            }
+            Err(TryRecvError::Disconnected) => {
+                return Commands {
+                    queued,
+                    disconnected: true,
+                };
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queued_commands_survive_sender_drop() {
+        let (sender, receiver) = mpsc::channel();
+        assert!(sender.send(Command::ReelIn).is_ok());
+        drop(sender);
+        let commands = read_commands(&receiver);
+        assert_eq!(commands.queued, [Command::ReelIn]);
+        assert!(commands.disconnected);
     }
 }

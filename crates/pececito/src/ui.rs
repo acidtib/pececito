@@ -12,7 +12,7 @@ use rune_kit::{
 
 use crate::update::{self, Update};
 use crate::{Fishing, Game, Screen, Session, State, StopReason};
-use fishing::{CAST_LENGTH, Cast, Haul, HookDelay, Loot, PauseReason, Phase};
+use fishing::{CAST_LENGTH, Haul, HookDelay, Loot, PauseReason, Phase};
 use game::{AddonMismatch, AddonState, Detection};
 
 /// Points square; the logo is rasterized at this size.
@@ -712,11 +712,11 @@ fn stats(state: &State, kit: &Kit) -> El {
 
 fn loot(state: &State, kit: &Kit) -> El {
     let c = &kit.c;
-    let haul = Haul::new(session_history(state));
     let header = row().w_full().child(section_label(kit, "Loot").grow(1.0));
     let list = panel(kit).key("loot").grow(1.0).min_h(0.0);
     let section = col().w_full().grow(1.0).min_h(0.0).gap(8.0);
-    let Some(latest) = haul.latest else {
+    let Some((haul, latest)) = session_haul(state).and_then(|haul| Some((haul, haul.latest?)))
+    else {
         return section.child(header).child(
             list.center().child(
                 text("Your catches show up here.")
@@ -800,11 +800,11 @@ fn loot(state: &State, kit: &Kit) -> El {
     )
 }
 
-fn session_history(state: &State) -> &[Cast] {
+fn session_haul(state: &State) -> Option<&Haul> {
     match &state.session {
-        Session::Fishing(fishing) => &fishing.run.history,
-        Session::Stopped(finished) => &finished.run.history,
-        Session::Idle => &[],
+        Session::Fishing(fishing) => Some(&fishing.haul),
+        Session::Stopped(finished) => Some(&finished.haul),
+        Session::Idle => None,
     }
 }
 
@@ -878,15 +878,21 @@ fn action_button(state: &State, kit: &Kit) -> El {
 /// Why Start fishing is unavailable, for its tooltip.
 fn start_blocked(state: &State) -> Option<&'static str> {
     if state.fishing_key.shortcut().is_none() {
-        Some("Set your fishing key in Settings first")
-    } else if state.fishing_key.is_recording() {
-        Some("Finish setting your fishing key first")
-    } else if state.window().is_none() {
-        Some("Open the game first")
-    } else if state.addon() != Some(AddonState::Showing) {
-        Some("Load Pececito's addon in the game first")
-    } else {
-        None
+        return Some("Set your fishing key in Settings first");
+    }
+    if state.fishing_key.is_recording() {
+        return Some("Finish setting your fishing key first");
+    }
+    if state.window().is_none() {
+        return Some("Open the game first");
+    }
+    match state.addon() {
+        Some(AddonState::Showing) => None,
+        Some(AddonState::NoPole) => Some("Equip a fishing pole first"),
+        Some(AddonState::NotInstalled) => Some("Install Pececito's addon first"),
+        Some(AddonState::Mismatched(_)) => Some("Update Pececito's addon first"),
+        Some(AddonState::Unreadable(_)) => Some("Keep the game window visible first"),
+        Some(AddonState::NotShowing) | None => Some("Load Pececito's addon in the game first"),
     }
 }
 
@@ -1355,6 +1361,10 @@ fn fishing_key_setting(state: &State, kit: &Kit) -> El {
     .width(132.0)
     .disabled(state.is_fishing())
     .on_change(|state: &mut State, shortcut, _tx| {
+        if let Some(shortcut) = shortcut {
+            game::Keystroke::parse(&shortcut.to_string())
+                .map_err(rune::ShortcutError::InvalidAccelerator)?;
+        }
         state.save_fishing_key(shortcut);
         Ok(())
     })

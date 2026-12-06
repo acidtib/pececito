@@ -39,10 +39,10 @@ impl Settings {
             for request in inbox {
                 match request {
                     Request::Write(write) => {
-                        if outbox.send(write(&mut prefs)).is_err() {
-                            return;
-                        }
-                        if let Some(waker) = thread_waker.get() {
+                        let outcome = write(&mut prefs);
+                        if outbox.send(outcome).is_ok()
+                            && let Some(waker) = thread_waker.get()
+                        {
                             waker();
                         }
                     }

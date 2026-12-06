@@ -17,7 +17,7 @@ const MODIFIERS: [(&str, KeyCode); 4] = [
 ];
 
 /// Key names as Rune writes a shortcut (`shift+f`), each at its US layout position.
-const KEYS: [(&str, KeyCode); 86] = [
+const KEYS: [(&str, KeyCode); 102] = [
     ("a", KeyCode::KEY_A),
     ("b", KeyCode::KEY_B),
     ("c", KeyCode::KEY_C),
@@ -104,6 +104,22 @@ const KEYS: [(&str, KeyCode); 86] = [
     ("bracketright", KeyCode::KEY_RIGHTBRACE),
     ("backslash", KeyCode::KEY_BACKSLASH),
     ("backquote", KeyCode::KEY_GRAVE),
+    ("numpad0", KeyCode::KEY_KP0),
+    ("numpad1", KeyCode::KEY_KP1),
+    ("numpad2", KeyCode::KEY_KP2),
+    ("numpad3", KeyCode::KEY_KP3),
+    ("numpad4", KeyCode::KEY_KP4),
+    ("numpad5", KeyCode::KEY_KP5),
+    ("numpad6", KeyCode::KEY_KP6),
+    ("numpad7", KeyCode::KEY_KP7),
+    ("numpad8", KeyCode::KEY_KP8),
+    ("numpad9", KeyCode::KEY_KP9),
+    ("numpadadd", KeyCode::KEY_KPPLUS),
+    ("numpadsubtract", KeyCode::KEY_KPMINUS),
+    ("numpadmultiply", KeyCode::KEY_KPASTERISK),
+    ("numpaddivide", KeyCode::KEY_KPSLASH),
+    ("numpaddecimal", KeyCode::KEY_KPDOT),
+    ("numpadenter", KeyCode::KEY_KPENTER),
 ];
 
 /// A key and the modifiers held with it.
@@ -195,6 +211,13 @@ mod tests {
             Ok(Keystroke {
                 modifiers: vec![KeyCode::KEY_LEFTCTRL, KeyCode::KEY_LEFTSHIFT],
                 key: KeyCode::KEY_F
+            })
+        );
+        assert_eq!(
+            Keystroke::parse("shift+numpad1"),
+            Ok(Keystroke {
+                modifiers: vec![KeyCode::KEY_LEFTSHIFT],
+                key: KeyCode::KEY_KP1
             })
         );
         assert!(Keystroke::parse("shift+nope").is_err());

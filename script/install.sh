@@ -21,9 +21,9 @@ main() {
     esac
 
     if command -v curl >/dev/null 2>&1; then
-        download() { curl -fL --progress-bar "$1" -o "$2"; }
+        download() { curl -fL --connect-timeout 15 --speed-time 30 --speed-limit 1024 --progress-bar "$1" -o "$2"; }
     elif command -v wget >/dev/null 2>&1; then
-        download() { wget -q --show-progress -O "$2" "$1"; }
+        download() { wget -q --timeout=30 --tries=2 --show-progress -O "$2" "$1"; }
     else
         echo "Install curl or wget, then run this again."
         exit 1
@@ -57,11 +57,31 @@ linux() {
         download "$base/pececito-linux-$arch.tar.gz" "$temp/pececito.tar.gz"
     fi
 
-    # Unpack first, so a broken download leaves the installed app alone.
-    mkdir -p "$temp/unpacked" "$HOME/.local"
-    tar -xzf "$temp/pececito.tar.gz" -C "$temp/unpacked"
-    rm -rf "$app"
-    mv "$temp/unpacked/pececito.app" "$app"
+    # Stage on the same filesystem as $app so swapping is atomic and leaves $app intact on error.
+    mkdir -p "$HOME/.local"
+    stage="$(mktemp -d "$HOME/.local/.pececito-install-XXXXXX")"
+    trap 'rm -rf "$temp" "$stage"' EXIT
+    tar -xzf "$temp/pececito.tar.gz" -C "$stage"
+    if [ ! -d "$stage/pececito.app" ]; then
+        echo "The downloaded archive is missing pececito.app."
+        exit 1
+    fi
+    backup=""
+    if [ -e "$app" ]; then
+        backup="$HOME/.local/.pececito.app.old.$$"
+        rm -rf "$backup"
+        mv "$app" "$backup"
+    fi
+    if ! mv "$stage/pececito.app" "$app"; then
+        if [ -n "$backup" ] && [ -e "$backup" ]; then
+            mv "$backup" "$app" || true
+        fi
+        echo "Couldn't put the new Pececito into place."
+        exit 1
+    fi
+    if [ -n "$backup" ]; then
+        rm -rf "$backup"
+    fi
 
     mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications"
     ln -sf "$app/bin/pececito" "$HOME/.local/bin/pececito"
@@ -105,10 +125,11 @@ remove_kde_window_rule() {
             *) continue ;;
         esac
         found=1
-        list="$(echo "$list" | tr ',' '\n' | grep -vx "$rule" | paste -sd, -)"
+        list="$(echo "$list" | tr ',' '\n' | (grep -vx "$rule" || true) | paste -sd, -)"
         kwriteconfig6 --file kwinrulesrc --group General --key "$key" "$list" || return 1
         if [ "$key" = "rules" ]; then
-            kwriteconfig6 --file kwinrulesrc --group General --key count "$(echo "$list" | tr ',' '\n' | grep -c .)" || return 1
+            count="$(echo "$list" | tr ',' '\n' | grep -c . || true)"
+            kwriteconfig6 --file kwinrulesrc --group General --key count "$count" || return 1
         fi
     done
     [ -n "$found" ] || return 0
