@@ -23,6 +23,14 @@ impl GameAudio {
         let dump = Command::new("pw-dump")
             .output()
             .map_err(|error| format!("Can't run pw-dump to find the game's sound: {error}"))?;
+        if !dump.status.success() {
+            let reason = String::from_utf8_lossy(&dump.stderr);
+            let reason = reason.trim();
+            if reason.is_empty() {
+                return Err(format!("pw-dump failed ({}).", dump.status));
+            }
+            return Err(format!("pw-dump failed: {reason}"));
+        }
         let target = stream_serial(&String::from_utf8_lossy(&dump.stdout), pid)?
             .ok_or("The game isn't playing any sound. Turn its sound on in the game's settings.")?;
         let mut recorder = Command::new("pw-record")
