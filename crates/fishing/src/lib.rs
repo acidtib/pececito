@@ -67,14 +67,6 @@ impl Level {
     pub fn balance(self) -> f32 {
         10.0 * (self.left / self.right).log10()
     }
-
-    fn mean(levels: &[Level]) -> Option<Level> {
-        let count = levels.len() as f32;
-        (!levels.is_empty()).then(|| Level {
-            left: levels.iter().map(|level| level.left).sum::<f32>() / count,
-            right: levels.iter().map(|level| level.right).sum::<f32>() / count,
-        })
-    }
 }
 
 /// How long to wait between hearing the splash and pressing the key: a random time in a range,
@@ -247,18 +239,6 @@ pub struct Cast {
     pub loot: Vec<Loot>,
 }
 
-impl Cast {
-    /// Whether this is a hook whose loot can still arrive.
-    pub fn awaits_loot(&self, now: f64) -> bool {
-        match self.outcome {
-            Outcome::Hooked { after } => {
-                self.loot.is_empty() && now - (self.at + after) <= LOOT_WAIT
-            }
-            _ => false,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Loot {
     /// The game's id for the item.
@@ -305,7 +285,7 @@ impl Haul {
         let latest = history
             .iter()
             .rev()
-            .find_map(|cast| cast.loot.first())
+            .find_map(|cast| cast.loot.last())
             .map(|newest| Latest {
                 item: newest.item,
                 caught: newest.count,
@@ -488,7 +468,9 @@ impl Run {
             Phase::Ready | Phase::Casting | Phase::Busy if activity == Activity::NoPole => {
                 self.enter(Phase::Paused(PauseReason::NoPole), now);
             }
-            Phase::Casting if activity == Activity::Busy => self.enter(Phase::Busy, now),
+            Phase::Ready | Phase::Casting if activity == Activity::Busy => {
+                self.enter(Phase::Busy, now)
+            }
             Phase::Busy if activity == Activity::Idle => self.enter(Phase::Ready, now),
             Phase::Waiting if !fishing => {
                 if !self.cast_start_known || now - self.cast_started >= CAST_LENGTH - 1.0 {
@@ -527,14 +509,27 @@ impl Run {
         if now - listening_from < SPLASH_WINDOW {
             return;
         }
-        let loud: Vec<Level> = self
+        let Some((oldest, _)) = self.recent.front() else {
+            return;
+        };
+        if now - *oldest < SPLASH_WINDOW / 2.0 {
+            return;
+        }
+        let (loud_count, left_sum, right_sum) = self
             .recent
             .iter()
             .map(|(_, level)| *level)
             .filter(|level| level.loudness() > SPLASH_THRESHOLD)
-            .collect();
-        let centered = Level::mean(&loud).is_some_and(|heard| heard.balance().abs() <= MAX_BALANCE);
-        if loud.len() * 2 >= self.recent.len() && centered {
+            .fold((0usize, 0.0f32, 0.0f32), |(count, left, right), level| {
+                (count + 1, left + level.left, right + level.right)
+            });
+        let centered = (loud_count > 0)
+            .then(|| Level {
+                left: left_sum / loud_count as f32,
+                right: right_sum / loud_count as f32,
+            })
+            .is_some_and(|heard| heard.balance().abs() <= MAX_BALANCE);
+        if loud_count * 2 >= self.recent.len() && centered {
             let (shortest, longest) = self.hook_delay.range();
             self.reaction = shortest + (longest - shortest) * self.random.next();
             self.enter(Phase::Hooking, now);
@@ -1028,28 +1023,44 @@ mod tests {
     }
 
     #[test]
-    fn a_hook_awaits_its_loot_until_it_lands_or_the_wait_runs_out() {
-        let fish = Loot {
-            item: 6358,
-            count: 1,
-        };
-        let hook = |loot: Vec<Loot>| Cast {
-            outcome: Outcome::Hooked { after: 5.0 },
-            at: 0.0,
-            loot,
-        };
-        assert!(hook(Vec::new()).awaits_loot(5.5));
-        assert!(!hook(vec![fish]).awaits_loot(5.5), "the loot landed");
-        assert!(
-            !hook(Vec::new()).awaits_loot(5.0 + LOOT_WAIT + 0.1),
-            "no loot is coming"
+    fn a_multi_item_catch_puts_the_newest_item_in_latest() {
+        let history = [caught(0.0, &[(6291, 1), (6358, 2)])];
+        let haul = Haul::new(&history);
+        assert_eq!(
+            haul.latest,
+            Some(Latest {
+                item: 6358,
+                caught: 2,
+                total: 2,
+            })
         );
-        let no_bite = Cast {
-            outcome: Outcome::NoBite,
-            at: 0.0,
-            loot: Vec::new(),
-        };
-        assert!(!no_bite.awaits_loot(1.0));
+        assert_eq!(
+            haul.rest,
+            [Loot {
+                item: 6291,
+                count: 1
+            }]
+        );
+    }
+
+    #[test]
+    fn waits_out_combat_or_casting_while_ready() {
+        let mut run = Run::new(0.0, HookDelay::Medium, 7);
+        let now = play(&mut run, 0.0, FRAME, quiet(), Activity::Busy);
+        assert_eq!(run.phase, Phase::Busy);
+        assert!(!run.key_due(now), "does not cast during combat");
+        let now = play(&mut run, now, FRAME, quiet(), Activity::Idle);
+        assert_eq!(run.phase, Phase::Ready);
+        assert!(run.key_due(now));
+    }
+
+    #[test]
+    fn ignores_a_single_loud_chunk_after_an_audio_gap() {
+        let mut run = Run::new(0.0, HookDelay::Medium, 7);
+        let now = cast(&mut run, 0.0);
+        let now = play(&mut run, now, 3.0, quiet(), Activity::Fishing);
+        run.hear(now + SPLASH_WINDOW + 0.5, splash());
+        assert_eq!(run.phase, Phase::Waiting);
     }
 
     #[test]
